@@ -60,7 +60,7 @@ Example API response from `/api/devices/scan`:
       "ip": "192.168.1.42",
       "mac": "b8:27:eb:11:22:33",
       "vendor": "Raspberry Pi",
-      "hostname": "pihole",
+      "hostname": "media-server.local",
       "last_seen": "2026-07-04 10:15:47"
     }
   ]
@@ -75,6 +75,8 @@ Example API response from `/api/devices/scan`:
 
 ```bash
 pip install -r requirements.txt
+# or
+uv sync
 ```
 
 **Run the server:**
@@ -109,3 +111,7 @@ NETPULSE_NETWORK="10.0.0.0/24" NETPULSE_PORT=8080 sudo -E python app.py
 - **[Scapy](https://scapy.net/)** — ARP packet crafting and network device discovery
 - **[psutil](https://github.com/giampaolo/psutil)** — cross-platform system and network statistics
 - **HTML5 Canvas** — zero-dependency bandwidth chart rendering
+
+<!-- "pihole" is real device name (Pi-hole DNS ad-blocker, common Raspberry Pi use). Niche jargon -->
+
+<br>
