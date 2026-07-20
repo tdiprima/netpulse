@@ -20,7 +20,7 @@ from monitor import (
     get_interface_stats,
     get_traffic_totals,
 )
-from scanner import guess_network_cidr, scan_network_arp, sort_devices_by_ip
+from scanner import guess_network_cidr, scan_network
 
 logging.basicConfig(
     level=os.environ.get("NETPULSE_LOG_LEVEL", "INFO").upper(),
@@ -65,8 +65,7 @@ def api_scan_devices():
     network = SCAN_NETWORK
     if network == "192.168.1.0/24":
         network = guess_network_cidr()
-    devices = scan_network_arp(network)
-    devices = sort_devices_by_ip(devices)
+    devices = scan_network(network)
     with devices_lock:
         cached_devices = devices
     return jsonify({"count": len(devices), "devices": devices})

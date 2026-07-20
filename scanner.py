@@ -1,61 +1,40 @@
+"""Network device discovery.
+
+Discovery combines three sources, because no single one sees every device:
+
+1. A unicast ping sweep — wakes Wi-Fi power-saving phones and tablets that
+   silently drop the broadcast ARP request, and populates the kernel ARP cache.
+2. The kernel ARP cache — needs no root and catches anything that replied.
+3. Scapy broadcast ARP — fast and authoritative, but only when run as root.
+
+The scanning host is added explicitly: a machine never ARP-replies to its own
+probe, so it is structurally invisible to steps 1 and 3.
+"""
+
+import ipaddress
 import logging
+import os
 import socket
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
+
+import psutil
+
+import arp_cache
+import ping_sweep
+from config import SCAN_MAX_WORKERS, SCAN_PING_TIMEOUT
+from vendors import lookup_vendor
 
 logger = logging.getLogger(__name__)
 
-COMMON_VENDORS = {
-    "00:50:56": "VMware",
-    "00:0c:29": "VMware",
-    "00:1a:11": "Google",
-    "00:1e:67": "Intel",
-    "00:25:00": "Apple",
-    "3c:22:fb": "Apple",
-    "a4:83:e7": "Apple",
-    "ac:de:48": "Apple",
-    "f0:18:98": "Apple",
-    "b8:27:eb": "Raspberry Pi",
-    "dc:a6:32": "Raspberry Pi",
-    "e4:5f:01": "Raspberry Pi",
-    "00:15:5d": "Microsoft Hyper-V",
-    "08:00:27": "VirtualBox",
-    "52:54:00": "QEMU/KVM",
-    "00:1c:42": "Parallels",
-    "00:16:3e": "Xen",
-    "f8:75:a4": "ASUS",
-    "fc:aa:14": "ASUS",
-    "00:e0:4c": "Realtek",
-    "00:1b:21": "Intel",
-    "3c:97:0e": "Intel",
-    "00:26:b9": "Dell",
-    "18:03:73": "Dell",
-    "d4:be:d9": "Dell",
-    "70:b3:d5": "Cisco",
-    "00:1a:a0": "Dell",
-    "2c:f0:5d": "Microsemi",
-    "b4:96:91": "Intel",
-    "00:23:24": "Cisco",
-    "00:17:c5": "Cisco",
-    "00:0d:b9": "PC Engines",
-    "4c:ed:fb": "ASUSTek",
-    "74:d4:35": "GIGA-BYTE",
-    "fc:34:97": "ASRock",
-    "a8:a1:59": "Hewlett Packard",
-    "3c:d9:2b": "Hewlett Packard",
-}
-
-
-def lookup_vendor(mac_address: str) -> str:
-    prefix = mac_address[:8].lower()
-    vendor = COMMON_VENDORS.get(prefix, "Unknown")
-    if vendor == "Unknown":
-        logger.debug("No vendor match for MAC prefix %s", prefix)
-    return vendor
+DEFAULT_NETWORK = "192.168.1.0/24"
+HOSTNAME_LOOKUP_WORKERS = 16
 
 
 def get_local_ip() -> Optional[str]:
+    """Return this host's primary IPv4 address, or None if undeterminable."""
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(1)
@@ -68,56 +47,203 @@ def get_local_ip() -> Optional[str]:
         return None
 
 
+def _find_interface_for_ip(target_ip: str) -> Optional[str]:
+    """Return the interface name that owns the given IPv4 address."""
+    try:
+        interfaces = psutil.net_if_addrs()
+    except OSError as err:
+        logger.warning("Could not enumerate interfaces: %s", err)
+        return None
+
+    for name, addresses in interfaces.items():
+        for address in addresses:
+            if address.family == socket.AF_INET and address.address == target_ip:
+                return name
+    return None
+
+
+def get_local_mac(local_ip: str) -> str:
+    """Return the MAC of the interface holding local_ip, or "" if unknown."""
+    interface_name = _find_interface_for_ip(local_ip)
+    if interface_name is None:
+        return ""
+
+    for address in psutil.net_if_addrs()[interface_name]:
+        if address.family == psutil.AF_LINK and address.address:
+            return address.address.lower()
+    return ""
+
+
+def _netmask_for_ip(target_ip: str) -> Optional[str]:
+    """Return the subnet mask configured on the interface holding target_ip."""
+    try:
+        interfaces = psutil.net_if_addrs()
+    except OSError as err:
+        logger.warning("Could not enumerate interfaces: %s", err)
+        return None
+
+    for addresses in interfaces.values():
+        for address in addresses:
+            if address.family == socket.AF_INET and address.address == target_ip:
+                return address.netmask
+    return None
+
+
 def guess_network_cidr() -> str:
+    """Derive the local network in CIDR form from the primary interface.
+
+    Uses the interface's real netmask rather than assuming /24, and falls back
+    to a /24 only when the mask cannot be read.
+    """
     local_ip = get_local_ip()
     if local_ip is None:
-        return "192.168.1.0/24"
+        return DEFAULT_NETWORK
+
+    netmask = _netmask_for_ip(local_ip)
+    if netmask:
+        try:
+            network = ipaddress.ip_network(f"{local_ip}/{netmask}", strict=False)
+            return str(network)
+        except ValueError as err:
+            logger.warning("Could not build network from %s/%s: %s", local_ip, netmask, err)
+
     octets = local_ip.split(".")
     return f"{octets[0]}.{octets[1]}.{octets[2]}.0/24"
 
 
-def scan_network_arp(network: str) -> list[dict]:
+def scan_network_arp(network: str) -> dict[str, str]:
+    """Broadcast ARP scan via scapy. Returns {ip: mac}.
+
+    Requires root. Returns {} rather than raising when unavailable, since the
+    ping sweep and ARP cache still produce usable results without it.
+    """
+    if os.geteuid() != 0:
+        logger.info("Not root — skipping broadcast ARP, using ping sweep + ARP cache")
+        return {}
+
     try:
         from scapy.all import ARP, Ether, srp
+        from scapy.error import Scapy_Exception
     except ImportError:
-        logger.error("Scapy not installed — cannot scan network")
-        return []
+        logger.warning("Scapy not installed — skipping broadcast ARP scan")
+        return {}
 
-    logger.info("ARP scanning %s", network)
-    devices = []
+    logger.info("Broadcast ARP scanning %s", network)
+    discovered: dict[str, str] = {}
 
     try:
         arp_request = ARP(pdst=network)
         broadcast = Ether(dst="ff:ff:ff:ff:ff:ff")
         packet = broadcast / arp_request
-        # answered, _ = srp(packet, timeout=3, verbose=False)
         answered, _ = srp(packet, timeout=5, retry=2, verbose=False)
 
-        for sent, received in answered:
-            mac = received.hwsrc.lower()
-            ip_addr = received.psrc
-            vendor = lookup_vendor(mac)
+        for _sent, received in answered:
+            discovered[received.psrc] = received.hwsrc.lower()
 
-            try:
-                hostname = socket.gethostbyaddr(ip_addr)[0]
-            except (socket.herror, socket.gaierror):
-                hostname = ""
-
-            devices.append({
-                "ip": ip_addr,
-                "mac": mac,
-                "vendor": vendor,
-                "hostname": hostname,
-                "last_seen": time.strftime("%Y-%m-%d %H:%M:%S"),
-            })
-
-        logger.info("Found %d devices on %s", len(devices), network)
+        logger.info("Broadcast ARP found %d devices", len(discovered))
     except PermissionError:
-        logger.error("ARP scan requires root privileges — run with sudo")
-    except Exception as err:
-        logger.error("ARP scan failed: %s", err)
+        logger.warning("Broadcast ARP needs root — falling back to ping sweep + ARP cache")
+    except (OSError, Scapy_Exception) as err:
+        logger.error("Broadcast ARP scan failed: %s", err)
 
-    return devices
+    return discovered
+
+
+def _resolve_hostname(ip_address: str) -> str:
+    """Reverse-resolve an IP to a hostname, or "" if it has no PTR record."""
+    try:
+        return socket.gethostbyaddr(ip_address)[0]
+    except (socket.herror, socket.gaierror, OSError):
+        return ""
+
+
+def _resolve_hostnames(ip_addresses: list[str]) -> dict[str, str]:
+    """Reverse-resolve many IPs concurrently, since each lookup can block."""
+    if not ip_addresses:
+        return {}
+
+    workers = max(1, min(HOSTNAME_LOOKUP_WORKERS, len(ip_addresses)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        hostnames = pool.map(_resolve_hostname, ip_addresses)
+        return dict(zip(ip_addresses, hostnames))
+
+
+def _filter_to_network(neighbours: dict[str, str], network: str) -> dict[str, str]:
+    """Drop neighbour entries that fall outside the scanned network."""
+    try:
+        parsed_network = ipaddress.ip_network(network, strict=False)
+    except ValueError as err:
+        logger.warning("Cannot filter neighbours, invalid network %r: %s", network, err)
+        return neighbours
+
+    in_network: dict[str, str] = {}
+    for ip_address, mac_address in neighbours.items():
+        try:
+            if ipaddress.IPv4Address(ip_address) in parsed_network:
+                in_network[ip_address] = mac_address
+        except ipaddress.AddressValueError:
+            continue
+    return in_network
+
+
+def _collect_neighbours(network: str) -> dict[str, str]:
+    """Gather {ip: mac} from every discovery source, merged and filtered."""
+    try:
+        ping_sweep.sweep(network, SCAN_PING_TIMEOUT, SCAN_MAX_WORKERS)
+    except ValueError as err:
+        logger.error("Ping sweep skipped: %s", err)
+    except FileNotFoundError:
+        logger.error("Ping sweep skipped: ping executable not available")
+
+    neighbours = _filter_to_network(arp_cache.read_neighbours(), network)
+
+    # Scapy results are freshest, so they win on conflict.
+    neighbours.update(_filter_to_network(scan_network_arp(network), network))
+
+    return neighbours
+
+
+def _add_local_host(neighbours: dict[str, str], network: str) -> None:
+    """Insert the scanning host, which never answers its own ARP probe."""
+    local_ip = get_local_ip()
+    if local_ip is None:
+        return
+
+    try:
+        if ipaddress.IPv4Address(local_ip) not in ipaddress.ip_network(network, strict=False):
+            return
+    except ValueError as err:
+        logger.warning("Could not place local IP %s in %s: %s", local_ip, network, err)
+        return
+
+    local_mac = get_local_mac(local_ip)
+    if not local_mac:
+        logger.warning("Could not determine local MAC for %s", local_ip)
+    neighbours[local_ip] = local_mac
+
+
+def scan_network(network: str) -> list[dict]:
+    """Discover devices on the network. Returns device records sorted by IP."""
+    neighbours = _collect_neighbours(network)
+    _add_local_host(neighbours, network)
+
+    ip_addresses = list(neighbours)
+    hostnames = _resolve_hostnames(ip_addresses)
+    scanned_at = time.strftime("%Y-%m-%d %H:%M:%S")
+
+    devices = [
+        {
+            "ip": ip_address,
+            "mac": neighbours[ip_address],
+            "vendor": lookup_vendor(neighbours[ip_address]),
+            "hostname": hostnames.get(ip_address, ""),
+            "last_seen": scanned_at,
+        }
+        for ip_address in ip_addresses
+    ]
+
+    logger.info("Discovered %d devices on %s", len(devices), network)
+    return sort_devices_by_ip(devices)
 
 
 def _ip_to_int(ip_str: str) -> int:
