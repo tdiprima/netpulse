@@ -90,7 +90,8 @@ def scan_network_arp(network: str) -> list[dict]:
         arp_request = ARP(pdst=network)
         broadcast = Ether(dst="ff:ff:ff:ff:ff:ff")
         packet = broadcast / arp_request
-        answered, _ = srp(packet, timeout=3, verbose=False)
+        # answered, _ = srp(packet, timeout=3, verbose=False)
+        answered, _ = srp(packet, timeout=5, retry=2, verbose=False)
 
         for sent, received in answered:
             mac = received.hwsrc.lower()
