@@ -1,4 +1,4 @@
-# NetPulse
+# NetPulse 📈 
 
 A real-time network monitoring dashboard that discovers devices, tracks bandwidth, and displays active connections — all from a single Python process.
 
